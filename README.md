@@ -5,11 +5,13 @@ Spring Boot 3.2 / Java 17 / MongoDB / OpenAPI 3.0. An API gateway that authentic
 ## Submission links
 
 - Source: https://github.com/ashwinkrishnavijay/rate_limiter-api_gateway
-- Once deployed, use the service `/api` as the backend URL and `/swagger-ui/index.html` as the API documentation URL.
+- Backend: https://rate-limiter-api-gateway-dg8n.onrender.com/api
+- Health: https://rate-limiter-api-gateway-dg8n.onrender.com/api/health
+- Swagger: https://rate-limiter-api-gateway-dg8n.onrender.com/swagger-ui/index.html
 
 ## Quick evaluation
 
-Open Swagger UI at `/swagger-ui/index.html`. Use `gateway-demo-key` as the `X-API-Key` header. The demo key permits **5 requests per 60-second window**, across both gateway routes. In a fresh window, send five requests and observe `200`, then a sixth request returns `429 Too Many Requests` with `Retry-After`. Wait until the reset timestamp to retry. The shared public demo key may already have used some of its quota. `/api/usage` reports its remaining quota without consuming a request.
+Open Swagger UI at `/swagger-ui/index.html`. Use `gateway-demo-key` as the `X-API-Key` header. The demo key permits **5 requests per 60-second window**, across all gateway routes. In a fresh window, send five requests and observe `200`, then a sixth request returns `429 Too Many Requests` with `Retry-After`. Wait until the reset timestamp to retry. The shared public demo key may already have used some of its quota. `/api/usage` reports its remaining quota without consuming a request.
 
 | Method | Endpoint | Access / function |
 |---|---|---|
@@ -18,8 +20,14 @@ Open Swagger UI at `/swagger-ui/index.html`. Use `gateway-demo-key` as the `X-AP
 | GET | `/api/routes` | Public route catalog |
 | GET | `/api/usage` | API key; current window usage |
 | GET | `/gateway/catalog` | API key; proxy to catalog service |
+| GET | `/gateway/products` | Authenticated; proxy to product demo service |
+| GET | `/gateway/orders` | Authenticated; proxy to order demo service |
+| GET | `/gateway/users` | Authenticated; proxy to synthetic user demo service |
 | GET | `/gateway/echo` | API key; proxy to echo service |
 | POST | `/gateway/echo` | API key; proxy JSON up to 64 KB |
+| POST | `/auth/register` | Public; register username/email and password |
+| POST | `/auth/login` | Public; obtain expiring bearer token |
+| GET | `/monitoring/usage` | Authenticated; current usage |
 | POST | `/api/admin/keys` | Admin key; create a client with name and limit |
 | GET | `/api/admin/keys` | Admin key; list hashed key metadata |
 | DELETE | `/api/admin/keys/{id}` | Admin key; revoke a client key |
@@ -32,6 +40,8 @@ curl -i -H 'X-API-Key: gateway-demo-key' http://localhost:8080/api/usage
 for i in $(seq 1 6); do curl -i -H 'X-API-Key: gateway-demo-key' http://localhost:8080/gateway/catalog; done
 curl -i -X POST -H 'X-API-Key: gateway-demo-key' -H 'Content-Type: application/json' -d '{"message":"hello"}' http://localhost:8080/gateway/echo
 ```
+
+Client registration: `POST /auth/register` with `{"username":"student-demo","password":"your-long-password"}`, then `POST /auth/login` with the same values. Send the returned one-hour session token using `Authorization: Bearer <token>` or Swagger’s `X-API-Key` header. Registered users have independent quotas; new login sessions share the same account quota. Passwords are BCrypt-hashed and session token hashes expire in MongoDB.
 
 For private clients, set a strong `GATEWAY_ADMIN_KEY` environment secret and send it as `X-Admin-Key` to `POST /api/admin/keys` with `{"name":"test client","limit":10}`. Copy the returned API key immediately; only its SHA-256 hash is stored. Keep admin and private client secrets out of source control. Revoke with the returned ID.
 
@@ -61,4 +71,4 @@ Render: create a Docker web service tied to this repo's main branch, set `MONGOD
 
 ## Scope and limitations
 
-The official linked assignment document was unavailable (deleted), so this implementation follows the project title, tags, and ZenClass submission fields. It implements a fixed-window algorithm, not token bucket/sliding window, and includes two embedded HTTP demo upstreams so evaluators do not depend on external APIs. Public demo quota is shared. The gateway does not claim to be a complete multi-tenant production service; consider per-plan policies, separate downstream deployments, load tests and metrics before production use.
+The official linked assignment document was unavailable (deleted), so this implementation follows the project title, tags, and ZenClass submission fields. It implements a fixed-window algorithm, not token bucket/sliding window, and includes embedded HTTP demo upstreams (catalog, echo, products, orders, and synthetic users) so evaluators do not depend on external APIs. Public demo quota is shared. The historical repository had a malformed nested `config/src` subtree; it is retained for reference but excluded from Maven compilation. The gateway does not claim to be a complete multi-tenant production service; consider per-plan policies, separate downstream deployments, load tests and metrics before production use.
