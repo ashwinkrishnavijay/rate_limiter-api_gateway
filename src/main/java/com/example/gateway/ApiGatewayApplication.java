@@ -16,6 +16,7 @@ import org.springframework.data.domain.Sort;
 import org.springframework.http.*;
 import org.springframework.web.bind.annotation.*;
 import org.springframework.web.server.ResponseStatusException;
+import org.springframework.security.crypto.bcrypt.BCryptPasswordEncoder;
 import org.bson.Document;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.tags.Tag;
@@ -52,11 +53,12 @@ public class ApiGatewayApplication {
 @RestController
 @Tag(name="Gateway",description="API gateway demo, rate-limited routes and API key management")
 class GatewayController {
-    static final String KEYS="gateway_keys", COUNTERS="gateway_counters";
+    static final String KEYS="gateway_keys", COUNTERS="gateway_counters", ACCOUNTS="gateway_accounts", SESSIONS="gateway_sessions";
     static final String DEMO_KEY="gateway-demo-key";
     static final int WINDOW_SECONDS=60, DEMO_LIMIT=5, MAX_BODY=65536;
     private final MongoTemplate mongo;
     private final String admin;
+    private final BCryptPasswordEncoder encoder=new BCryptPasswordEncoder();
     private final String internalToken=UUID.randomUUID().toString();
     private final HttpClient http=HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(3))
           .followRedirects(HttpClient.Redirect.NEVER).build();
@@ -65,6 +67,7 @@ class GatewayController {
     @EventListener(ApplicationReadyEvent.class)
     void initialize() {
         mongo.indexOps(COUNTERS).ensureIndex(new Index().on("expiresAt",Sort.Direction.ASC).expire(Duration.ZERO));
+        mongo.indexOps(SESSIONS).ensureIndex(new Index().on("expiresAt",Sort.Direction.ASC).expire(Duration.ZERO));
         mongo.upsert(Query.query(Criteria.where("_id").is(hash(DEMO_KEY))),new Update()
             .setOnInsert("name","Evaluation demo").setOnInsert("limit",DEMO_LIMIT).setOnInsert("active",true)
             .setOnInsert("createdAt",Date.from(Instant.now())),KEYS);
@@ -82,8 +85,36 @@ class GatewayController {
     }
     @GetMapping("/api/routes")
     @Operation(summary="Return the allowlisted routes and supported methods")
-    Map<String,Object> routes(){return Map.of("routes",List.of(Map.of("path","/gateway/catalog","methods",List.of("GET")),Map.of("path","/gateway/echo","methods",List.of("GET","POST"))),"policy","Fixed window, per API key, shared across routes", "windowSeconds",WINDOW_SECONDS);}
+    Map<String,Object> routes(){return Map.of("routes",List.of(Map.of("path","/gateway/catalog","methods",List.of("GET")),Map.of("path","/gateway/products","methods",List.of("GET")),Map.of("path","/gateway/orders","methods",List.of("GET")),Map.of("path","/gateway/users","methods",List.of("GET")),Map.of("path","/gateway/echo","methods",List.of("GET","POST"))),"policy","Fixed window, per API key, shared across routes", "windowSeconds",WINDOW_SECONDS);}
 
+    record AuthRequest(String username,String email,String password) {}
+    static String identity(AuthRequest req){
+        String id=req.username()!=null&&!req.username().isBlank()?req.username():req.email();
+        if(id==null||id.isBlank()||id.length()>120)throw new ResponseStatusException(HttpStatus.BAD_REQUEST,"Username or email is required (maximum 120 characters)");
+        return id.trim().toLowerCase(Locale.ROOT);
+    }
+    @PostMapping(value="/auth/register",consumes=MediaType.APPLICATION_JSON_VALUE)
+    @Operation(summary="Register a rate-limited client account")
+    ResponseEntity<Map<String,Object>> register(@RequestBody AuthRequest req){
+        String name=identity(req);String password=req.password();
+        if(password==null||password.length()<8||password.getBytes(StandardCharsets.UTF_8).length>72)throw new ResponseStatusException(HttpStatus.BAD_REQUEST,"Password must be at least 8 characters and at most 72 UTF-8 bytes");
+        String id="account_"+hash(name);
+        try{mongo.insert(new Document("_id",id).append("name",name).append("passwordHash",encoder.encode(password)).append("createdAt",Date.from(Instant.now())),ACCOUNTS);}
+        catch(DuplicateKeyException e){throw new ResponseStatusException(HttpStatus.CONFLICT,"Account already exists");}
+        mongo.upsert(Query.query(Criteria.where("_id").is(id)),new Update().setOnInsert("name",name).setOnInsert("limit",DEMO_LIMIT).setOnInsert("active",true).setOnInsert("createdAt",Date.from(Instant.now())),KEYS);
+        return ResponseEntity.status(201).body(Map.of("message","Registered","username",name,"limit",DEMO_LIMIT));
+    }
+    @PostMapping(value="/auth/login",consumes=MediaType.APPLICATION_JSON_VALUE)
+    @Operation(summary="Login and receive a time-limited bearer token")
+    Map<String,Object> login(@RequestBody AuthRequest req){
+        String name=identity(req);String id="account_"+hash(name);Document account=mongo.findById(id,Document.class,ACCOUNTS);
+        if(account==null||req.password()==null||req.password().getBytes(StandardCharsets.UTF_8).length>72||!encoder.matches(req.password(),account.getString("passwordHash")))throw new ResponseStatusException(HttpStatus.UNAUTHORIZED,"Invalid credentials");
+        Document client=mongo.findById(id,Document.class,KEYS);if(client==null||!Boolean.TRUE.equals(client.getBoolean("active")))throw new ResponseStatusException(HttpStatus.UNAUTHORIZED,"Inactive client");
+        String token="session_"+UUID.randomUUID()+UUID.randomUUID();Instant expires=Instant.now().plus(Duration.ofHours(1));
+        mongo.insert(new Document("_id",hash(token)).append("clientId",id).append("expiresAt",Date.from(expires)),SESSIONS);
+        return Map.of("token",token,"tokenType","Bearer","expiresAt",expires.toString(),"limit",client.getInteger("limit"));
+    }
+    static String credential(String key,HttpServletRequest request){String authorization=request.getHeader("Authorization");return key!=null&&!key.isBlank()?key:authorization!=null&&authorization.startsWith("Bearer ")?authorization.substring(7):null;}
     record KeyRequest(String name,Integer limit) {}
     @PostMapping(value="/api/admin/keys",consumes=MediaType.APPLICATION_JSON_VALUE)
     @Operation(summary="Create a client API key (administrator only)")
@@ -101,18 +132,27 @@ class GatewayController {
     @Operation(summary="Revoke a client key (administrator only)")
     ResponseEntity<Void> revoke(@RequestHeader(value="X-Admin-Key",required=false)String supplied,@PathVariable String id){requireAdmin(supplied);if(id.equals(hash(DEMO_KEY)))throw new ResponseStatusException(HttpStatus.BAD_REQUEST,"The evaluation demo key cannot be revoked");var result=mongo.updateFirst(Query.query(Criteria.where("_id").is(id)),new Update().set("active",false),KEYS);if(result.getMatchedCount()==0)throw new ResponseStatusException(HttpStatus.NOT_FOUND,"Key not found");return ResponseEntity.noContent().build();}
 
-    @GetMapping("/api/usage")
+    @GetMapping({"/api/usage","/monitoring/usage"})
     @Operation(summary="Inspect current window usage without consuming quota")
-    Map<String,Object> usage(@RequestHeader(value="X-API-Key",required=false)String key){Document client=client(key);int limit=client.getInteger("limit");long now=Instant.now().getEpochSecond();long window=windowStart(now);Document count=mongo.findById(client.getString("_id")+":"+window,Document.class,COUNTERS);int used=count==null?0:count.getInteger("count",0);return Map.of("limit",limit,"used",used,"remaining",Math.max(0,limit-used),"resetEpochSeconds",window+WINDOW_SECONDS);}
+    Map<String,Object> usage(@RequestHeader(value="X-API-Key",required=false)String key,HttpServletRequest request){Document client=client(credential(key,request));int limit=client.getInteger("limit");long now=Instant.now().getEpochSecond();long window=windowStart(now);Document count=mongo.findById(client.getString("_id")+":"+window,Document.class,COUNTERS);int used=count==null?0:count.getInteger("count",0);return Map.of("limit",limit,"used",used,"remaining",Math.max(0,limit-used),"resetEpochSeconds",window+WINDOW_SECONDS);}
     @GetMapping(value="/gateway/catalog")
     @Operation(summary="Proxy a rate-limited GET request to the catalog service")
-    ResponseEntity<byte[]> catalog(@RequestHeader(value="X-API-Key",required=false)String key,HttpServletRequest request){return proxy(key,"catalog","GET",null,request.getLocalPort());}
+    ResponseEntity<byte[]> catalog(@RequestHeader(value="X-API-Key",required=false)String key,HttpServletRequest request){return proxy(credential(key,request),"catalog","GET",null,request.getLocalPort());}
+    @GetMapping(value="/gateway/products")
+    @Operation(summary="Proxy a rate-limited product service request")
+    ResponseEntity<byte[]> products(@RequestHeader(value="X-API-Key",required=false)String key,HttpServletRequest request){return proxy(credential(key,request),"products","GET",null,request.getLocalPort());}
+    @GetMapping(value="/gateway/orders")
+    @Operation(summary="Proxy a rate-limited order service request")
+    ResponseEntity<byte[]> orders(@RequestHeader(value="X-API-Key",required=false)String key,HttpServletRequest request){return proxy(credential(key,request),"orders","GET",null,request.getLocalPort());}
+    @GetMapping(value="/gateway/users")
+    @Operation(summary="Proxy a rate-limited synthetic user service request")
+    ResponseEntity<byte[]> users(@RequestHeader(value="X-API-Key",required=false)String key,HttpServletRequest request){return proxy(credential(key,request),"users","GET",null,request.getLocalPort());}
     @GetMapping(value="/gateway/echo")
     @Operation(summary="Proxy a rate-limited GET request to the echo service")
-    ResponseEntity<byte[]> echoGet(@RequestHeader(value="X-API-Key",required=false)String key,HttpServletRequest request){return proxy(key,"echo","GET",null,request.getLocalPort());}
+    ResponseEntity<byte[]> echoGet(@RequestHeader(value="X-API-Key",required=false)String key,HttpServletRequest request){return proxy(credential(key,request),"echo","GET",null,request.getLocalPort());}
     @PostMapping(value="/gateway/echo",consumes=MediaType.APPLICATION_JSON_VALUE)
     @Operation(summary="Proxy a rate-limited JSON POST request to the echo service")
-    ResponseEntity<byte[]> echoPost(@RequestHeader(value="X-API-Key",required=false)String key,@RequestBody byte[] body,HttpServletRequest request){if(body.length>MAX_BODY)throw new ResponseStatusException(HttpStatus.PAYLOAD_TOO_LARGE,"Maximum payload is 64 KB");return proxy(key,"echo","POST",body,request.getLocalPort());}
+    ResponseEntity<byte[]> echoPost(@RequestHeader(value="X-API-Key",required=false)String key,@RequestBody byte[] body,HttpServletRequest request){if(body.length>MAX_BODY)throw new ResponseStatusException(HttpStatus.PAYLOAD_TOO_LARGE,"Maximum payload is 64 KB");return proxy(credential(key,request),"echo","POST",body,request.getLocalPort());}
 
     ResponseEntity<byte[]> proxy(String key,String route,String method,byte[] body,int localPort){
         Document client=client(key);int limit=client.getInteger("limit");long now=Instant.now().getEpochSecond();long window=windowStart(now);String counterId=client.getString("_id")+":"+window;
@@ -135,11 +175,17 @@ class GatewayController {
     }
     @Hidden @GetMapping("/internal/demo/catalog")
     Map<String,Object> upstreamCatalog(@RequestHeader(value="X-Internal-Token",required=false)String token){requireInternal(token);return Map.of("service","catalog-service","items",List.of(Map.of("id",1,"name","Notebook"),Map.of("id",2,"name","Pen")));}
+    @Hidden @GetMapping("/internal/demo/products")
+    List<Map<String,Object>> upstreamProducts(@RequestHeader(value="X-Internal-Token",required=false)String token){requireInternal(token);return List.of(Map.of("id",1,"name","Notebook","price",150),Map.of("id",2,"name","Pen","price",20));}
+    @Hidden @GetMapping("/internal/demo/orders")
+    List<Map<String,Object>> upstreamOrders(@RequestHeader(value="X-Internal-Token",required=false)String token){requireInternal(token);return List.of(Map.of("id",1001,"productId",1,"quantity",2,"status","CONFIRMED"));}
+    @Hidden @GetMapping("/internal/demo/users")
+    List<Map<String,Object>> upstreamUsers(@RequestHeader(value="X-Internal-Token",required=false)String token){requireInternal(token);return List.of(Map.of("id",1,"name","Sample User","role","DEMO"));}
     @Hidden @GetMapping("/internal/demo/echo")
     Map<String,Object> upstreamEcho(@RequestHeader(value="X-Internal-Token",required=false)String token){requireInternal(token);return Map.of("service","echo-service","method","GET");}
     @Hidden @PostMapping(value="/internal/demo/echo",consumes=MediaType.APPLICATION_JSON_VALUE)
     Map<String,Object> upstreamPost(@RequestHeader(value="X-Internal-Token",required=false)String token,@RequestBody Object body){requireInternal(token);return Map.of("service","echo-service","method","POST","body",body);}
-    Document client(String key){if(key==null||key.isBlank()||key.length()>200)throw new ResponseStatusException(HttpStatus.UNAUTHORIZED,"Valid X-API-Key required");Document client=mongo.findById(hash(key),Document.class,KEYS);if(client==null||!Boolean.TRUE.equals(client.getBoolean("active")))throw new ResponseStatusException(HttpStatus.UNAUTHORIZED,"Invalid or revoked API key");return client;}
+    Document client(String key){if(key==null||key.isBlank()||key.length()>200)throw new ResponseStatusException(HttpStatus.UNAUTHORIZED,"Valid X-API-Key required");Document client=mongo.findById(hash(key),Document.class,KEYS);if(client==null&&key.startsWith("session_")){Document session=mongo.findById(hash(key),Document.class,SESSIONS);if(session!=null&&session.getDate("expiresAt").after(Date.from(Instant.now())))client=mongo.findById(session.getString("clientId"),Document.class,KEYS);}if(client==null||!Boolean.TRUE.equals(client.getBoolean("active")))throw new ResponseStatusException(HttpStatus.UNAUTHORIZED,"Invalid or revoked API key");return client;}
     void requireAdmin(String supplied){if(admin.isBlank()||!equal(admin,supplied))throw new ResponseStatusException(HttpStatus.UNAUTHORIZED,"Valid X-Admin-Key required");}
     void requireInternal(String supplied){if(!equal(internalToken,supplied))throw new ResponseStatusException(HttpStatus.FORBIDDEN,"Internal service only");}
     static boolean equal(String a,String b){return b!=null&&MessageDigest.isEqual(a.getBytes(StandardCharsets.UTF_8),b.getBytes(StandardCharsets.UTF_8));}
